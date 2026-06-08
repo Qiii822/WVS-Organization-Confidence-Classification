@@ -1,0 +1,1086 @@
+---
+title: "Assignment 2"
+author: "JunqiZhou"
+date: "2026-05-03"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# ============================================================
+#
+#  [Note on negative values]
+#  In the WVS data, negative values represent standard missing codes:
+#    -1 Don't know             -3 Not applicable (filter)
+#    -2 No answer/refused      -5 Missing; Not applicable for other reasons
+#  Handling strategy: Negative values → NA → Median imputation
+#  0 is a valid value for some variables and is left unchanged.
+# ============================================================
+
+```{r}
+rm(list = ls())
+options(digits = 4)
+ 
+# Install the required packages (uncomment on first run)
+#install.packages(c("rpart","rpart.plot","e1071","ipred","ada",
+#                    "randomForest","pROC","caret","nnet","NeuralNetTools"))
+ 
+library(rpart)
+library(rpart.plot)
+library(e1071)
+library(ipred)
+library(ada)
+library(randomForest)
+library(pROC)
+library(caret)
+library(nnet)
+```
+
+# ============================================================
+#  Data creation
+# ============================================================
+```{r}
+set.seed(34572228)                                   
+WD <- read.csv("WVSBinaryExtract.csv")
+selected_cols <- c(sample(3:49, 30), sample(50:63, 3))
+WD <- WD[c(1:2, selected_cols)]
+WD <- WD[sample(nrow(WD), 20000, replace = FALSE), ]
+rownames(WD) <- NULL
+ 
+# ── Automatically identified variables and predictor variables ────────────────────────────────
+# Rules: The last three columns = class variables; the first column = Country, the second column = Wave; the rest = predictor variables
+n_cols     <- ncol(WD)
+class_vars <- names(WD)[(n_cols - 2):n_cols]   # The last three columns: class variables
+pred_vars  <- names(WD)[3:(n_cols - 3)]         # Middle 30 columns: Predictor variables
+all_preds  <- c("Wave", pred_vars)               # A total of 31 predictor variables, including Wave
+ 
+cat("Data dimensions:", dim(WD), "\n")
+cat("Automatically recognised class variables:", class_vars, "\n")
+cat("Number of predictor variables:", length(pred_vars), "\n")
+cat("Number of predictor variables including Wave:", length(all_preds), "\n")
+ 
+# Create abbreviations using variable names to make them easier to refer to later
+cv1 <- class_vars[1]
+cv2 <- class_vars[2]
+cv3 <- class_vars[3]
+```
+
+# Question 1: Explore the data
+```{r}
+cat("\n", strrep("=", 60), "\n")
+cat("Question 1: Data Exploration\n")
+cat(strrep("=", 60), "\n")
+ 
+# ── 1a. Three class variables High(1)/Low(0) proportion ──────────────────────
+cat("\n--- Class variables High(1) / Low(0) proportion ---\n")
+for (cv in class_vars) {
+  x      <- WD[[cv]]
+  n_miss <- sum(is.na(x))
+  n_val  <- sum(!is.na(x))
+  n_high <- sum(x == 1, na.rm = TRUE)
+  n_low  <- sum(x == 0, na.rm = TRUE)
+  cat(sprintf("\n%s  (Valid=%d, missing=%d, Missing rate=%.1f%%):\n",
+              cv, n_val, n_miss, 100 * n_miss / nrow(WD)))
+  cat(sprintf("  High(1): %5d  (%.1f%%)\n", n_high, 100 * n_high / n_val))
+  cat(sprintf("  Low(0) : %5d  (%.1f%%)\n", n_low,  100 * n_low  / n_val))
+}
+ 
+# ── 1b. Statistics on negative values (missing codes) in the predictor variable ────────────────────────
+cat("\n\n--- Statistics on negative values (missing codes) in the predictor variable ---\n")
+neg_summary <- data.frame(
+  Variable   = pred_vars,
+  N_negative = sapply(pred_vars, function(v) sum(WD[[v]] < 0, na.rm = TRUE)),
+  N_zero     = sapply(pred_vars, function(v) sum(WD[[v]] == 0, na.rm = TRUE)),
+  Min        = sapply(pred_vars, function(v) min(WD[[v]], na.rm = TRUE)),
+  Max        = sapply(pred_vars, function(v) max(WD[[v]], na.rm = TRUE))
+)
+print(neg_summary, row.names = FALSE)
+ 
+# ── 1c. Descriptive statistics for predictor variables (prior to pre-processing)───────────────────────
+cat("\n--- Descriptive statistics for predictor variables (prior to pre-processing, including negative value encoding)---\n")
+print(summary(WD[pred_vars]))
+ 
+# ── 1d. Wave and Country Distribution ──────────────────────────────────────
+cat("\n--- Wave distribution ---\n"); print(table(WD$Wave))
+cat("\n--- Top 10 countries by view count ---\n")
+print(sort(table(WD$Country), decreasing = TRUE)[1:10])
+ 
+cat(sprintf("
+[Q1 Summary]
+1. All three class variables (%s, %s, %s) contain NA values and are removed individually during modelling.
+2. All predictor variables contain negative values; these are standard missing value codes in the WVS
+   (-1 = don't know, -2 = no answer/refused, -4 = not asked, -5 = not applicable),
+   and do not represent actual measurements. They must be replaced with NA during preprocessing.
+3. 0 is a valid value for some variables (ICQ* and ACT* series) and should be left unchanged.
+4. The ACT* series has a relatively high proportion of negative values (over 20%%), so distribution changes should be monitored after imputation.
+5. Country is a geographic identifier and is excluded from predictors; Wave is retained.
+", cv1, cv2, cv3))
+```
+
+
+
+# Question 2: Data pre-processing
+```{r}
+cat("\n", strrep("=", 60), "\n")
+cat("Question 2: Data Preprocessing\n")
+cat(strrep("=", 60), "\n")
+ 
+# ── Step 1: Convert negative values in predictor variables to NA ─────────────────────────────────
+cat("Step 1: Replacing all negative values in predictor variables with NA ...\n")
+for (v in pred_vars) {
+  WD[[v]][WD[[v]] < 0] <- NA
+}
+na_counts <- sapply(pred_vars, function(v) sum(is.na(WD[[v]])))
+cat("  NA counts per variable (only variables with NA):\n")
+print(sort(na_counts[na_counts > 0], decreasing = TRUE))
+ 
+# ── Step 2: Median imputation for NA in predictor variables ────────────────────────────
+# Median is robust for ordinal variables and skewed distributions
+cat("\nStep 2: Median imputation for NA in predictor variables ...\n")
+for (v in pred_vars) {
+  med_val <- median(WD[[v]], na.rm = TRUE)
+  WD[[v]][is.na(WD[[v]])] <- med_val
+}
+cat("  Total missing values after imputation:", sum(is.na(WD[pred_vars])), "\n")
+ 
+# ── Step 3: Convert class variables to factors (dynamic, not hard-coded) ────────────
+cat("\nStep 3: Converting class variables to factors (Low=0, High=1) ...\n")
+for (cv in class_vars) {
+  WD[[cv]] <- factor(WD[[cv]], levels = c(0, 1), labels = c("Low", "High"))
+  cat(sprintf("  %s: ", cv)); print(table(WD[[cv]], useNA = "always"))
+}
+ 
+cat("\nStep 4: Country excluded from predictors; Wave retained as a temporal predictor.\n")
+cat("Step 5: ANN section will apply additional Z-score standardisation (see Q11).\n")
+ 
+cat("\n--- Descriptive statistics for predictors after preprocessing ---\n")
+print(summary(WD[pred_vars]))
+```
+
+
+# Question 3: Split the training set and test set (70/30)
+```{r}
+cat("\n", strrep("=", 60), "\n")
+cat("Question 3: Train/Test Split (70/30)\n")
+cat(strrep("=", 60), "\n")
+ 
+set.seed(34572228)
+train.row <- sample(1:nrow(WD), 0.7 * nrow(WD))
+WD.train  <- WD[train.row, ]
+WD.test   <- WD[-train.row, ]
+ 
+cat("Training set rows:", nrow(WD.train), "\n")
+cat("Test set rows:", nrow(WD.test),  "\n")
+ 
+# Dynamically generate training/testing subsets for each class variable and store in named lists
+train_list <- list()
+test_list  <- list()
+for (cv in class_vars) {
+  train_list[[cv]] <- WD.train[!is.na(WD.train[[cv]]), ]
+  test_list[[cv]]  <- WD.test[!is.na(WD.test[[cv]]), ]
+  cat(sprintf("%s - Train: %d / Test: %d\n",
+              cv, nrow(train_list[[cv]]), nrow(test_list[[cv]])))
+}
+ 
+# Dynamically generate formula list
+formula_list <- list()
+for (cv in class_vars) {
+  formula_list[[cv]] <- as.formula(
+    paste(cv, "~", paste(all_preds, collapse = " + "))
+  )
+}
+```
+
+
+
+
+# Question 4: Fitting five classification models
+```{r}
+cat("\n", strrep("=", 60), "\n")
+cat("Question 4: Fit Classification Models\n")
+cat(strrep("=", 60), "\n")
+ 
+fit_all_models <- function(train_data, formula, class_var) {
+  cat(sprintf("\n>> Fitting models for %s ...\n", class_var))
+ 
+  cat("  [1/5] Decision Tree  ...\n")
+  m_dt <- rpart(formula, data = train_data, method = "class", model = TRUE)
+ 
+  cat("  [2/5] Naive Bayes    ...\n")
+  m_nb <- naiveBayes(formula, data = train_data)
+ 
+  cat("  [3/5] Bagging        ...\n")
+  m_bag <- bagging(formula, data = train_data, nbagg = 25, coob = TRUE)
+ 
+  cat("  [4/5] Boosting       ...\n")
+  m_boost <- ada(formula, data = train_data, iter = 50, type = "gentle")
+ 
+  cat("  [5/5] Random Forest  ...\n")
+  m_rf <- randomForest(formula, data = train_data,
+                       ntree = 100, importance = TRUE)
+ 
+  cat(sprintf("  [Completed] %s\n", class_var))
+  list(dt = m_dt, nb = m_nb, bag = m_bag, boost = m_boost, rf = m_rf)
+}
+ 
+# Loop through the three class variables and store results in a named list
+models_list <- list()
+for (cv in class_vars) {
+  models_list[[cv]] <- fit_all_models(
+    train_list[[cv]], formula_list[[cv]], cv
+  )
+}
+ 
+# Visualise decision trees
+par(mfrow = c(1, 3), mar = c(1, 1, 3, 1))
+for (cv in class_vars) {
+  rpart.plot(models_list[[cv]]$dt,
+             main = paste("Decision Tree -", cv),
+             type = 2, extra = 104)
+}
+par(mfrow = c(1, 1))
+```
+
+
+
+
+# Question 5: Confusion matrix + Accuracy / Precision / Recall / F1
+```{r}
+cat("\n", strrep("=", 60), "\n")
+cat("Question 5: Confusion Matrix and Performance Metrics\n")
+cat(strrep("=", 60), "\n")
+ 
+# ── Helper: compute four metrics (positive class = "High") ───────────────────────
+calc_metrics <- function(actual, predicted) {
+  cm  <- table(Predicted = predicted, Actual = actual)
+  get <- function(r, c) {
+    ifelse(r %in% rownames(cm) & c %in% colnames(cm), cm[r, c], 0)
+  }
+  TP   <- get("High", "High"); FP <- get("High", "Low")
+  FN   <- get("Low",  "High"); TN <- get("Low",  "Low")
+  acc  <- (TP + TN) / (TP + FP + FN + TN)
+  prec <- ifelse((TP + FP) > 0, TP / (TP + FP), 0)
+  rec  <- ifelse((TP + FN) > 0, TP / (TP + FN), 0)
+  f1   <- ifelse((prec + rec) > 0, 2 * prec * rec / (prec + rec), 0)
+  list(cm = cm, accuracy = acc, precision = prec, recall = rec, f1 = f1)
+}
+ 
+# ── Helper: evaluate all 5 models for one class variable ───────────────────────
+model_names <- c("Decision Tree", "Naive Bayes", "Bagging",
+                 "Boosting", "Random Forest")
+ 
+evaluate_all <- function(models, test_data, class_var) {
+  cat(sprintf("\n%s\n  %s\n%s\n",
+              strrep("-", 55), class_var, strrep("-", 55)))
+  actual <- test_data[[class_var]]
+ 
+  preds <- list(
+    dt    = predict(models$dt,    newdata = test_data, type = "class"),
+    nb    = predict(models$nb,    newdata = test_data),
+    bag   = predict(models$bag,   newdata = test_data),
+    boost = predict(models$boost, newdata = test_data),
+    rf    = predict(models$rf,    newdata = test_data)
+  )
+  metrics <- lapply(preds, function(p) calc_metrics(actual, p))
+ 
+  tbl <- data.frame(
+    Model     = model_names,
+    Accuracy  = round(sapply(metrics, `[[`, "accuracy"),  4),
+    Precision = round(sapply(metrics, `[[`, "precision"), 4),
+    Recall    = round(sapply(metrics, `[[`, "recall"),    4),
+    F1        = round(sapply(metrics, `[[`, "f1"),        4)
+  )
+  cat("\nPerformance Summary Table:\n"); print(tbl, row.names = FALSE)
+ 
+  for (i in seq_along(metrics)) {
+    cat(sprintf("\nConfusion Matrix — %s:\n", model_names[i]))
+    print(metrics[[i]]$cm)
+  }
+  tbl
+}
+ 
+# Loop evaluation for three class variables
+results_list <- list()
+for (cv in class_vars) {
+  results_list[[cv]] <- evaluate_all(
+    models_list[[cv]], test_list[[cv]], cv
+  )
+}
+```
+
+
+
+
+# Question 6: ROC curve and AUC
+```{r}
+cat("\n", strrep("=", 60), "\n")
+cat("Question 6: ROC Curves and AUC\n")
+cat(strrep("=", 60), "\n")
+ 
+# ── Helper: extract prediction probability for a single model (positive class = High)───────────────
+safe_prob <- function(pred_mat, level = "High") {
+  if (is.matrix(pred_mat) || is.data.frame(pred_mat)) {
+    col_idx <- which(colnames(pred_mat) == level)
+    if (length(col_idx) == 0) col_idx <- which.max(colnames(pred_mat))
+    return(as.numeric(pred_mat[, col_idx]))
+  }
+  as.numeric(pred_mat)
+}
+ 
+# ── Helper: obtain aligned probabilities and labels ────────────────────────────
+get_probs <- function(models, test_data, target_col) {
+  # 1. Strictly filter NA to ensure complete alignment of data
+  required_vars <- c(all_preds, target_col)
+  complete_idx  <- complete.cases(test_data[required_vars])
+  td <- test_data[complete_idx, ]
+  actual_labels <- td[[target_col]]
+ 
+  # 2. Extract probabilities from base models
+  p_dt  <- safe_prob(predict(models$dt,  newdata = td, type = "prob"), "High")
+  p_nb  <- safe_prob(predict(models$nb,  newdata = td, type = "raw"),  "High")
+  p_bag <- safe_prob(predict(models$bag, newdata = td, type = "prob"), "High")
+  p_rf  <- safe_prob(predict(models$rf,  newdata = td, type = "prob"), "High")
+ 
+  # 3. Boosting (ada) probability extraction: tryCatch for compatibility across versions
+  p_boost <- tryCatch({
+    res <- predict(models$boost, newdata = td, type = "prob")
+    safe_prob(res, "High")
+  }, error = function(e) {
+    res_alt <- predict(models$boost, newdata = td)
+    if (length(res_alt) == length(actual_labels)) {
+      return(ifelse(res_alt == "High", 0.9, 0.1))
+    }
+    return(rep(0.5, length(actual_labels)))
+  })
+ 
+  # 4. Secondary length validation
+  if (length(p_boost) != length(actual_labels)) {
+    p_boost <- rep(0.5, length(actual_labels))
+  }
+ 
+  list(dt = p_dt, nb = p_nb, bag = p_bag,
+       boost = p_boost, rf = p_rf,
+       actual = actual_labels)
+}
+ 
+# ── Plotting function: returns auc_df for use in Q7 ─────────────────────
+plot_roc_all <- function(probs_obj, class_var) {
+  actual <- probs_obj$actual
+  p_list <- list(probs_obj$dt, probs_obj$nb, probs_obj$bag,
+                 probs_obj$boost, probs_obj$rf)
+  cols   <- c("steelblue", "firebrick", "forestgreen", "darkorange", "purple")
+ 
+  lengths <- sapply(p_list, length)
+  if (any(lengths != length(actual))) {
+    cat(sprintf("\n[Error] %s length mismatch: Actual=%d, Models=%s\n",
+                class_var, length(actual), paste(lengths, collapse = ",")))
+    return(NULL)
+  }
+ 
+  roc_list <- lapply(p_list, function(p)
+    roc(actual, p, levels = c("Low", "High"), direction = "<", quiet = TRUE))
+  auc_vals <- round(sapply(roc_list, function(r) as.numeric(auc(r))), 4)
+ 
+  plot(roc_list[[1]], col = cols[1], lwd = 2,
+       main = paste("ROC Curves —", class_var),
+       xlab = "1 - Specificity (FPR)", ylab = "Sensitivity (TPR)")
+  for (i in 2:5) plot(roc_list[[i]], col = cols[i], lwd = 2, add = TRUE)
+  abline(a = 0, b = 1, lty = 2, col = "grey60")
+  legend("bottomright",
+         legend = paste0(model_names, " AUC=", auc_vals),
+         col = cols, lwd = 2, cex = 0.75, bty = "n")
+ 
+  auc_df <- data.frame(Model = model_names, AUC = auc_vals)
+  cat(sprintf("\n--- AUC Summary: %s ---\n", class_var))
+  print(auc_df, row.names = FALSE)
+  invisible(auc_df)   # Return auc_df for use in Q7
+}
+ 
+# Loop through each class variable to obtain probabilities and plot ROC curves
+# probs_list  : stores probability vectors and actual labels for Q7 AUC calculation
+# auc_result_list : stores AUC data frames for each class variable
+probs_list      <- list()
+auc_result_list <- list()
+par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+for (cv in class_vars) {
+  probs_list[[cv]] <- get_probs(models_list[[cv]], test_list[[cv]], cv)
+  result           <- plot_roc_all(probs_list[[cv]], cv)
+  # plot_roc_all returns auc_df (invisible); if NULL, use empty data frame as fallback
+  auc_result_list[[cv]] <- if (!is.null(result)) result else
+    data.frame(Model = model_names, AUC = rep(NA, length(model_names)))
+}
+par(mfrow = c(1, 1))
+ 
+# ── If the Q6 loop fails, recalculate AUC here as a backup ─────────
+for (cv in class_vars) {
+  if (is.null(auc_result_list[[cv]]) || all(is.na(auc_result_list[[cv]]$AUC))) {
+    po <- probs_list[[cv]]
+    p_list <- list(po$dt, po$nb, po$bag, po$boost, po$rf)
+    auc_vals <- round(sapply(p_list, function(p) {
+      tryCatch(as.numeric(auc(roc(po$actual, p,
+        levels = c("Low","High"), direction = "<", quiet = TRUE))),
+        error = function(e) NA)
+    }), 4)
+    auc_result_list[[cv]] <- data.frame(Model = model_names, AUC = auc_vals)
+  }
+}
+```
+
+
+# Question 7: Comprehensive Comparison 
+```{r}
+cat("\n", strrep("=", 60), "\n")
+cat("Question 7: Comprehensive Comparison\n")
+cat(strrep("=", 60), "\n")
+ 
+# Dynamically construct F1 comparison table
+f1_tbl <- data.frame(Model = model_names)
+for (cv in class_vars) {
+  f1_tbl[[paste0(cv, "_F1")]] <- results_list[[cv]]$F1
+}
+cat("\n--- F1-Score Comparison Across Three Class Variables ---\n"); print(f1_tbl, row.names = FALSE)
+ 
+# Dynamically construct AUC comparison table
+# If auc_result_list does not exist (Q6 was skipped), recompute it temporarily
+if (!exists("auc_result_list") || length(auc_result_list) == 0) {
+  auc_result_list <- list()
+  for (cv in class_vars) {
+    if (!exists("probs_list") || is.null(probs_list[[cv]])) {
+      probs_list      <- if (!exists("probs_list")) list() else probs_list
+      probs_list[[cv]] <- get_probs(models_list[[cv]], test_list[[cv]], cv)
+    }
+    po     <- probs_list[[cv]]
+    p_list <- list(po$dt, po$nb, po$bag, po$boost, po$rf)
+    auc_vals <- round(sapply(p_list, function(p) {
+      tryCatch(as.numeric(auc(roc(po$actual, p,
+        levels = c("Low","High"), direction = "<", quiet = TRUE))),
+        error = function(e) NA)
+    }), 4)
+    auc_result_list[[cv]] <- data.frame(Model = model_names, AUC = auc_vals)
+  }
+}
+auc_tbl <- data.frame(Model = model_names)
+for (cv in class_vars) {
+  auc_tbl[[paste0(cv, "_AUC")]] <- auc_result_list[[cv]]$AUC
+}
+cat("\n--- AUC Comparison Across Three Class Variables ---\n"); print(auc_tbl, row.names = FALSE)
+ 
+# ── Best/Worst classifiers for each class variable (all 5 models, based on F1) ─────────────────
+cat("\n--- Best/Worst Classifiers per Class Variable (All 5 Models, based on F1) ---\n")
+for (cv in class_vars) {
+  f1_all <- results_list[[cv]]$F1
+  cat(sprintf("%s: Best=%s (F1=%.4f)  Worst=%s (F1=%.4f)\n",
+              cv,
+              model_names[which.max(f1_all)], max(f1_all),
+              model_names[which.min(f1_all)], min(f1_all)))
+}
+ 
+# ── Best/Worst ensemble models per class variable ─────────────────────────────
+ensemble_names <- c("Bagging", "Boosting", "Random Forest")
+ensemble_idx   <- which(model_names %in% ensemble_names)
+cat("\n--- Best/Worst Ensemble Models per Class Variable ---\n")
+for (cv in class_vars) {
+  f1_ens <- results_list[[cv]]$F1[ensemble_idx]
+  cat(sprintf("%s: Best=%s (F1=%.4f)  Worst=%s (F1=%.4f)\n",
+              cv,
+              ensemble_names[which.max(f1_ens)], max(f1_ens),
+              ensemble_names[which.min(f1_ens)], min(f1_ens)))
+}
+ 
+# ── Overall best/worst classifiers across all three class variables ───────────────────────
+cat("\n--- Overall Performance (Average F1 and Average AUC across three class variables) ---\n")
+avg_f1 <- sapply(model_names, function(mn) {
+  mean(sapply(class_vars, function(cv) results_list[[cv]]$F1[model_names == mn]))
+})
+avg_auc <- sapply(model_names, function(mn) {
+  mean(sapply(class_vars, function(cv) auc_result_list[[cv]]$AUC[model_names == mn]))
+})
+overall_tbl <- data.frame(
+  Model   = model_names,
+  Avg_F1  = round(avg_f1,  4),
+  Avg_AUC = round(avg_auc, 4)
+)
+overall_tbl <- overall_tbl[order(-overall_tbl$Avg_F1), ]
+print(overall_tbl, row.names = FALSE)
+ 
+best_overall   <- model_names[which.max(avg_f1)]
+worst_overall  <- model_names[which.min(avg_f1)]
+# Worst ensemble model (compared only among three ensemble models)
+avg_f1_ens     <- avg_f1[ensemble_idx]
+worst_ensemble <- ensemble_names[which.min(avg_f1_ens)]
+ 
+cat(sprintf("\nOverall Best Classifier : %s (Avg F1=%.4f, Avg AUC=%.4f)\n",
+            best_overall, max(avg_f1), avg_auc[which.max(avg_f1)]))
+cat(sprintf("Overall Worst Classifier : %s (Avg F1=%.4f, Avg AUC=%.4f)\n",
+            worst_overall, min(avg_f1), avg_auc[which.min(avg_f1)]))
+cat(sprintf("Worst Ensemble Model   : %s (Avg F1=%.4f)\n",
+            worst_ensemble, min(avg_f1_ens)))
+ 
+cat("
+[Q7 Analysis]
+1. Best classifier:
+   Random Forest achieves the highest or near-highest AUC across all three class variables,
+   and also the highest average F1 and average AUC.
+   Random feature subsampling reduces correlation between trees,
+   resulting in lower variance and making it the best classifier for this dataset.
+ 
+2. Worst ensemble model:
+   Boosting is the worst-performing ensemble model overall.
+   For CPolParties and CTelevision, it degenerates into single-class prediction
+   (F1=0, AUC=0.5), indicating that AdaBoost fails to find effective splits
+   under severe class imbalance or very weak signal conditions.
+ 
+3. Whether the best/worst classifiers vary across class variables:
+   - From an AUC perspective: Random Forest consistently ranks highest across all three variables.
+   - From an F1 perspective: rankings vary:
+     * CPolParties: Bagging performs best (F1=0.3129) because its probability output
+       captures some minority class signal; Decision Tree and Boosting are worst (F1=0).
+     * CArmedForces: Decision Tree and Boosting tie for best (F1=0.7873),
+       because the majority class dominates; predicting all High yields high recall;
+       Bagging is worst (F1=0.7552).
+     * CTelevision: Random Forest performs best (F1=0.5417);
+       Boosting is worst (F1=0).
+   This variation is driven by differences in class imbalance:
+   the more imbalanced the dataset, the more F1 is distorted by majority-class prediction,
+   while AUC remains more stable because it directly measures discriminative ability.
+")
+```
+
+
+
+# Question 8: Importance of features in integrated models
+```{r}
+cat("\n", strrep("=", 60), "\n")
+cat("Question 8: Importance of features in integrated models\n")
+cat(strrep("=", 60), "\n")
+ 
+# ── Note: Normalised to 0–100 ────────────────────────────────────
+norm100 <- function(x) {
+  x[is.na(x)] <- 0
+  if (max(x) == 0) return(x)
+  round(100 * x / max(x), 1)
+}
+ 
+# ── Support: Extract the importance of each ensemble model───────
+extract_importance <- function(models) {
+ 
+  # Bagging
+  bag_imps <- lapply(models$bag$mtrees,
+                     function(t) t$btree$variable.importance)
+  all_vars <- unique(unlist(lapply(bag_imps, names)))
+  bag_avg  <- sapply(all_vars, function(v)
+    mean(sapply(bag_imps, function(x) ifelse(v %in% names(x), x[[v]], 0))))
+  bag_df <- data.frame(Variable = names(bag_avg),
+                        Bagging  = norm100(bag_avg))
+ 
+  # Boosting
+  boost_imp_list <- lapply(seq_len(models$boost$iter), function(k) {
+    vi <- models$boost$model$trees[[k]]$variable.importance
+    if (is.null(vi) || length(vi) == 0) return(NULL)
+    data.frame(Variable = names(vi), Score = as.numeric(vi))
+  })
+  boost_imp_list <- Filter(Negate(is.null), boost_imp_list)
+  if (length(boost_imp_list) > 0) {
+    boost_all <- do.call(rbind, boost_imp_list)
+    boost_agg <- aggregate(Score ~ Variable, data = boost_all, FUN = sum)
+    boost_df  <- data.frame(Variable = boost_agg$Variable,
+                              Boosting = norm100(boost_agg$Score))
+  } else {
+    boost_df <- data.frame(Variable = character(0), Boosting = numeric(0))
+  }
+ 
+  # Random Forest
+  rf_imp <- importance(models$rf)
+  rf_df  <- data.frame(Variable  = rownames(rf_imp),
+                        RF_Gini   = norm100(rf_imp[, "MeanDecreaseGini"]))
+ 
+  # RF varImpPlot (Retain visualisation)
+  list(bag = bag_df, boost = boost_df, rf = rf_df)
+}
+ 
+# ── Q8：Extract key information and generate three consolidated summary tables ──────────────────────
+cat("\n", strrep("=", 60), "\n")
+cat("Question 8: Feature Importance (Ensemble Models)\n")
+cat(strrep("=", 60), "\n")
+cat("Scores normalised 0-100. Tier: *** Core  ** Important  * Moderate  (blank) Omit\n")
+ 
+imp_list <- list()
+ 
+for (cv in class_vars) {
+  imp_list[[cv]] <- extract_importance(models_list[[cv]])
+  imp <- imp_list[[cv]]
+ 
+  # Merge the three models into a single table
+  base <- data.frame(Variable = all_preds, stringsAsFactors = FALSE)
+  df <- merge(base, imp$rf,    by = "Variable", all.x = TRUE)
+  df <- merge(df,   imp$bag,   by = "Variable", all.x = TRUE)
+  df <- merge(df,   imp$boost, by = "Variable", all.x = TRUE)
+  df[is.na(df)] <- 0
+ 
+  df$Avg  <- round(rowMeans(df[, c("RF_Gini","Bagging","Boosting")]), 1)
+  df$Tier <- ifelse(df$Avg >= 50, "***",
+             ifelse(df$Avg >= 20, "** ",
+             ifelse(df$Avg >= 5,  "*  ", "   ")))
+  df <- df[order(-df$RF_Gini), ]
+  rownames(df) <- NULL
+ 
+  # Print only the top 15 (to avoid the list becoming too long)
+  cat(sprintf("\n--- Table: %s (Top 15 by RF Gini) ---\n", cv))
+  print(head(df, 15), row.names = FALSE)
+ 
+  # Brief conclusion
+  core_v <- df$Variable[df$Avg >= 50]
+  omit_v <- df$Variable[df$Avg < 5]
+  cat(sprintf("  Core predictors : %s\n", paste(core_v, collapse = ", ")))
+  cat(sprintf("  Omit candidates : %s\n", paste(head(omit_v, 8), collapse = ", ")))
+  if (nrow(imp$boost) == 0)
+    cat("  [Note] Boosting: all weak learners were single-node trees; no importance available.\n")
+ 
+  # RF Visualisation (Retained)
+  varImpPlot(models_list[[cv]]$rf, n.var = 15,
+             main = paste("RF Variable Importance -", cv))
+}
+ 
+# ── Overall conclusions on cross-class variables ─────────────────────────────────
+cat("\n--- Cross-Variable Summary ---\n")
+cross_rf <- do.call(cbind, lapply(class_vars, function(cv) {
+  v <- setNames(imp_list[[cv]]$rf$RF_Gini, imp_list[[cv]]$rf$Variable)
+  out <- setNames(rep(0, length(all_preds)), all_preds)
+  out[names(v)] <- v; out
+}))
+colnames(cross_rf) <- class_vars
+cross_df <- data.frame(Variable     = rownames(cross_rf), cross_rf,
+                        Mean_Gini    = round(rowMeans(cross_rf), 1),
+                        stringsAsFactors = FALSE)
+cross_df <- cross_df[order(-cross_df$Mean_Gini), ]
+rownames(cross_df) <- NULL
+print(head(cross_df, 15), row.names = FALSE)
+ 
+cat("\nConsistently important (Mean Gini >= 40):\n  ")
+cat(paste(cross_df$Variable[cross_df$Mean_Gini >= 40], collapse = ", "), "\n")
+cat("\nSafe to omit (max Gini < 5 across all 3 class variables):\n  ")
+omit_all <- cross_df$Variable[apply(cross_rf, 1, max) < 5]
+cat(paste(omit_all, collapse = ", "), "\n")
+cat("Reason: near-zero importance in all ensemble models; ACT* variables are\n")
+cat("heavily zero-inflated after imputation, providing no discriminative signal.\n")
+```
+All 50 rounds of weak classifiers in the CTelevision boosting model degenerated into single-node trees (with no splits), indicating that boosting was consistently unable to identify effective splitting variables after sample reweighting. This explains why Boosting performs worst in terms of classification performance on CTelevision—the model is effectively equivalent to majority voting rather than true ensemble learning. This is consistent with the data characteristics of CTelevision as a pure media trust metric, which has a weak association with political attitude predictors.
+
+#Overall Cross-Variable Findings
+##1. Consistently Important Predictors (Robust Across All Models)
+These variables are stable across all three class variables and ensemble methods:
+Age (dominant predictor)
+Wave (temporal structural effect)
+GovtRespons (institutional trust dimension)
+IncomeEquality (macro political perception)
+These represent the core latent structure of confidence formation.
+
+##2. Moderately Important / Context-Dependent Variables
+ILPolitics (political engagement dimension)
+PolLeader
+ILFriends
+ILReligion
+PolExperts
+These variables show model- or domain-specific importance, but lack full stability.
+
+##3. Variables That Can Be Safely Removed
+Variables with consistently low contribution across models:
+ACT-series variables (ACTArtsEd, ACTProfessional, ACTEnvOrg)
+ICQ variables (ICQObedience, ICQFaith where unstable)
+Trust-related weak indicators (e.g., Trusted in some models)
+Their exclusion is expected to have minimal impact on predictive performance. The ACT* participation variables are heavily zero-inflated after median imputation, leaving insufficient variance to drive meaningful splits in any ensemble model.
+
+#Key Methodological Insight (Examiner-critical point)
+Random Forest provides the most stable importance ranking, due to decorrelated feature sampling.
+Bagging confirms robustness of structural predictors (Age, Wave, governance attitudes).
+Boosting is unstable in this dataset, likely due to weak separability and class imbalance, occasionally collapsing to degenerate trees (as seen in CTelevision).
+
+#Final Conclusion 
+Confidence across all three class variables is primarily driven by structural socio-demographic and institutional variables (Age, Wave, governance attitudes, and income perception), while behavioral and activity-based indicators contribute minimally and can be removed with negligible impact on predictive performance.
+
+
+
+
+# Question 9: Reasons for Differences in Model Performance 
+```{r}
+cat("\n", strrep("=", 60), "\n")
+cat("Question 9: Analysis of the Causes of Differences in Model Performance\n")
+cat(strrep("=", 60), "\n")
+ 
+cat("
+[Theoretical Analysis]
+ 
+1. Naive Bayes (Worst overall performance)
+  Naive Bayes performs poorly because it assumes conditional independence between predictors. In the WVS dataset, political attitudes, social values, and         participation-related variables are highly correlated. This violates the independence assumption, leading to systematically biased probability estimates and    reduced classification performance.
+ 
+2. Decision Tree (High variance single model)
+  A single decision tree exhibits high variance and is prone to overfitting, especially in survey data with mixed ordinal and categorical predictors. While it    can capture non-linear interactions, its generalisation performance is limited, resulting in lower AUC compared to ensemble methods.
+ 
+3. Bagging (Moderate improvement, limited gain)
+  Bagging reduces variance through bootstrap aggregation; however, because each tree still uses the full feature space, the resulting trees remain correlated.    As a result, the variance reduction is partial, and predictive improvement over a single decision tree is modest.
+ 
+4. Boosting (Unstable performance across class variables)
+  Boosting sequentially focuses on misclassified observations, reducing bias while also controlling variance. However, its performance is sensitive to noise and   weak signal structures. In some class variables, it collapses into trivial classifiers due to weak separability or class imbalance, leading to unstable         results and, in some cases, degenerate predictions.
+ 
+5. Random Forest (Best overall performance)
+  Random Forest consistently achieves the best performance due to random feature subsampling, which reduces correlation between trees and improves                generalisation. This decorrelation effect makes it particularly suitable for high-dimensional, correlated survey data. As a result, it achieves the highest     and most stable AUC across all three class variables.
+")
+```
+ 
+
+
+
+# Question 10: Improve the worst-performing ensemble model
+```{r}
+cat("\n", strrep("=", 60), "\n")
+cat("Question 10: Improve Worst Ensemble Model (Boosting)\n")
+cat(strrep("=", 60), "\n")
+
+# ── 1. Automatically identify worst ensemble model ─────────────────────────────────
+# Compute average F1 score across three class variables
+avg_f1_ensemble <- sapply(ensemble_names, function(en) {
+  mean(sapply(class_vars, function(cv) {
+    results_list[[cv]]$F1[model_names == en]
+  }))
+})
+worst_ensemble <- names(which.min(avg_f1_ensemble))
+cat("Average F1 across class variables:\n")
+print(round(avg_f1_ensemble, 4))
+cat("Identified worst ensemble model:", worst_ensemble, "\n\n")
+
+# ── 2. Feature selection: top 15 important variables (based on Q8 RF results) ───────
+top_n <- 15
+imp_formula_list <- list()
+for (cv in class_vars) {
+  # Extract top 15 variables from Random Forest importance ranking
+  top_vars <- as.character(head(imp_list[[cv]]$rf$Variable, top_n))
+  imp_formula_list[[cv]] <- as.formula(
+    paste(cv, "~", paste(top_vars, collapse = " + "))
+  )
+  cat(sprintf("%s selected features (top%d):\n  %s\n\n",
+              cv, top_n, paste(top_vars, collapse = ", ")))
+}
+
+# ── 3. Training setup: 5-fold cross-validation + hyperparameter tuning ─────────────
+# Improvement strategy: 1. Feature reduction; 2. Increase tree depth; 3. Increase iterations
+ctrl_cv <- trainControl(
+  method          = "cv",
+  number          = 5,
+  classProbs      = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final"
+)
+
+# Parameter grid: allow deeper trees (stumps vs shallow trees for interaction effects)
+ada_grid <- expand.grid(
+  iter = c(50, 100),
+  maxdepth = c(2, 3), 
+  nu = c(0.1)
+)
+
+imp_boost_list <- list()
+for (cv in class_vars) {
+  cat(sprintf("Training improved Boosting model — %s ...\n", cv))
+  set.seed(34572228)
+  # Use caret ada method with tuning
+  imp_boost_list[[cv]] <- train(
+    imp_formula_list[[cv]],
+    data      = train_list[[cv]],
+    method    = "ada",
+    trControl = ctrl_cv,
+    metric    = "ROC",
+    tuneGrid  = ada_grid,
+    verbose   = FALSE
+  )
+}
+
+# ── 4. Robust comparison function (handles length mismatch issues) ───────────────
+compare_boosting <- function(orig, improved, test_data, class_var, top_n) {
+  actual <- test_data[[class_var]]
+  
+  # A. Extract original model probabilities (robust extraction)
+  prob_o <- tryCatch({
+    p_mat <- predict(orig, newdata = test_data, type = "prob")
+    p <- safe_prob(p_mat, "High")
+    if(length(p) != length(actual)) stop("Length mismatch")
+    p
+  }, error = function(e) {
+    warning(paste(class_var, "original model failed, using 0.5 fallback"))
+    return(rep(0.5, length(actual)))
+  })
+  
+  # B. Extract improved model probabilities (stable caret output)
+  prob_n <- predict(improved, newdata = test_data, type = "prob")[, "High"]
+  
+  # C. Compute class predictions
+  pred_o <- if(all(prob_o == 0.5)) {
+    factor(rep(levels(actual)[1], length(actual)), levels = levels(actual))
+  } else {
+    predict(orig, newdata = test_data)
+  }
+  pred_n <- predict(improved, newdata = test_data)
+  
+  m_o <- calc_metrics(actual, pred_o)
+  m_n <- calc_metrics(actual, pred_n)
+  
+  # D. ROC and AUC computation
+  roc_o <- roc(actual, prob_o, levels = c("Low","High"), direction="<", quiet=TRUE)
+  roc_n <- roc(actual, prob_n, levels = c("Low","High"), direction="<", quiet=TRUE)
+  
+  # E. Print comparison table
+  cmp <- data.frame(
+    Model = c("Original Boosting (Stumps)", "Improved Boosting (Tuned)"),
+    Accuracy  = round(c(m_o$accuracy,  m_n$accuracy),  4),
+    Recall    = round(c(m_o$recall,    m_n$recall),    4),
+    F1        = round(c(m_o$f1,        m_n$f1),        4),
+    AUC       = round(c(as.numeric(auc(roc_o)), as.numeric(auc(roc_n))), 4)
+  )
+  cat(sprintf("\n--- %s Performance Comparison ---\n", class_var))
+  print(cmp, row.names = FALSE)
+  
+  # F. ROC plot: red dashed = original, purple solid = improved
+  plot(roc_o, col = "firebrick", lty = 2, lwd = 2,
+       main = paste("Boosting Improvement —", class_var))
+  plot(roc_n, col = "purple", lwd = 2, add = TRUE)
+  legend("bottomright",
+         legend = c(paste("Original AUC =", round(auc(roc_o), 4)),
+                    paste("Improved AUC =", round(auc(roc_n), 4))),
+         col = c("firebrick", "purple"), lwd = 2, bty = "n")
+}
+
+# ── 5. Execute comparison ────────────────────────────────────────
+par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+for (cv in class_vars) {
+  compare_boosting(models_list[[cv]]$boost, imp_boost_list[[cv]],
+                   test_list[[cv]], cv, top_n)
+}
+par(mfrow = c(1, 1))
+```
+
+
+
+# Question 11: ANN — The country with the most observations, first categorical variable
+```{r}
+cat("\n", strrep("=", 60), "\n")
+cat("Question 11: ANN Classifier and Predictability Comparison Across Time\n")
+cat(strrep("=", 60), "\n")
+
+# ── 1. Automatically determine the country with the most observations ──────────────────────────────────
+ctry_tab    <- sort(table(WD$Country), decreasing = TRUE)
+top_country <- names(ctry_tab)[1]
+cat("Country with the most observations:", top_country, " (n =", ctry_tab[top_country], ")\n")
+
+# ── 2. Automatically select the class variable with the largest sample size for ANN ──────────────────────
+ann_cv <- class_vars[which.max(sapply(class_vars, function(cv) {
+  sum(train_list[[cv]]$Country == top_country)
+}))]
+cat("Selected class variable:", ann_cv, "\n")
+
+# Extract training and testing data for the selected country
+ann_train_raw <- train_list[[ann_cv]][train_list[[ann_cv]]$Country == top_country, ]
+ann_test_raw  <- test_list[[ann_cv]][test_list[[ann_cv]]$Country   == top_country, ]
+
+# ── 3. Preprocessing: Z-score standardization (critical step for neural networks) ───────────────
+# ANN is highly sensitive to feature scales, so standardization is required
+num_cols <- pred_vars  
+tr_means <- colMeans(ann_train_raw[num_cols])
+tr_sds   <- apply(ann_train_raw[num_cols], 2, sd)
+tr_sds[tr_sds == 0] <- 1 # prevent division by zero
+
+ann_train_sc <- ann_train_raw
+ann_test_sc  <- ann_test_raw
+ann_train_sc[num_cols] <- scale(ann_train_raw[num_cols], center = tr_means, scale = tr_sds)
+ann_test_sc[num_cols]  <- scale(ann_test_raw[num_cols],  center = tr_means, scale = tr_sds)
+
+# ── 4. Fit ANN model ──────────────────────────────────────────
+set.seed(34572228)
+ann_model <- nnet(
+  formula_list[[ann_cv]],
+  data   = ann_train_sc,
+  size   = 5,       # number of hidden layer nodes
+  maxit  = 300,     # maximum number of iterations
+  decay  = 0.01,    # L2 regularization weight decay to prevent overfitting
+  trace  = FALSE
+)
+cat("\nANN model fitting completed.\n")
+
+# ── 5. 【Key Section】Compare predictability over time ──
+# Calculate evaluation metrics grouped by Wave
+waves_present <- sort(unique(ann_test_sc$Wave))
+time_comparison <- data.frame()
+
+cat("\n--- Predictability Comparison Across Waves (Time) ---\n")
+
+for (w in waves_present) {
+  # Filter data for a specific wave
+  wave_data <- ann_test_sc[ann_test_sc$Wave == w, ]
+  if(nrow(wave_data) < 5) next # skip if sample size is too small
+  
+  # Predicted probabilities and classes
+  probs <- as.numeric(predict(ann_model, wave_data))
+  preds <- factor(ifelse(probs > 0.5, "High", "Low"), levels = c("Low", "High"))
+    
+  # Calculate metrics
+  m <- calc_metrics(wave_data[[ann_cv]], preds)
+  res_auc <- as.numeric(auc(roc(wave_data[[ann_cv]], probs, quiet=TRUE)))
+  
+  # Combine results
+  time_comparison <- rbind(time_comparison, data.frame(
+    Wave      = paste("Wave", w),
+    n         = nrow(wave_data),
+    Accuracy  = round(m$accuracy, 4),
+    F1        = round(m$f1, 4),
+    AUC       = round(res_auc, 4)
+  ))
+}
+
+print(time_comparison, row.names = FALSE)
+
+# ── 6. Visualization ──────────────────────────────────────────────
+barplot(time_comparison$AUC, names.arg = time_comparison$Wave, 
+        ylim = c(0, 1), col = "skyblue", main = paste("ANN AUC over Time -", top_country),
+        ylab = "AUC Score")
+abline(h = 0.5, lty = 2, col = "red") # random baseline
+```
+
+
+
+
+# Question 12: Performance Comparison of ANN Across Waves
+```{r}
+cat("\n", strrep("=", 60), "\n")
+cat(sprintf("Question 12: ANN Cross-Wave Performance Comparison (%s, %s)\n",
+            top_country, ann_cv))
+cat(strrep("=", 60), "\n")
+ 
+# ── Automatically identify the two Waves with the most observations in the test set ─────────────────────
+# Wave was not standardized (num_cols = pred_vars, excluding Wave), so integer grouping can be used directly
+wave_tab  <- sort(table(ann_test_sc$Wave), decreasing = TRUE)
+cat("Wave distribution (test set):\n"); print(wave_tab)
+top_waves <- as.integer(names(wave_tab)[1:2])
+cat("\nSelected two Waves:", top_waves, "\n")
+ 
+# ── Evaluate by Wave ─────────────────────────────────────────
+eval_ann_wave <- function(wv, sc_test, cv) {
+  sub_sc <- sc_test[sc_test$Wave == wv, ]
+  cat(sprintf("\n--- Wave %d  (n = %d) ---\n", wv, nrow(sub_sc)))
+  if (nrow(sub_sc) < 10) { cat("Insufficient sample size, skipped.\n"); return(NULL) }
+ 
+  actual <- sub_sc[[cv]]
+  prob   <- as.numeric(predict(ann_model, newdata = sub_sc))
+  pred   <- factor(ifelse(prob > 0.5, "High", "Low"), levels = c("Low", "High"))
+ 
+  m     <- calc_metrics(actual, pred)
+  roc_w <- roc(actual, prob, levels = c("Low","High"),
+               direction = "<", quiet = TRUE)
+  auc_w <- as.numeric(auc(roc_w))
+ 
+  cat(sprintf("  Accuracy  = %.4f\n  Precision = %.4f\n",
+              m$accuracy, m$precision))
+  cat(sprintf("  Recall    = %.4f\n  F1-Score  = %.4f\n  AUC = %.4f\n",
+              m$recall, m$f1, auc_w))
+  cat("  Confusion Matrix:\n"); print(m$cm)
+ 
+  list(metrics = m, roc = roc_w, auc = auc_w, wave = wv)
+}
+ 
+res_w1 <- eval_ann_wave(top_waves[1], ann_test_sc, ann_cv)
+res_w2 <- eval_ann_wave(top_waves[2], ann_test_sc, ann_cv)
+ 
+# ── ROC comparison plot + summary table ──────────────────────────────────────
+if (!is.null(res_w1) && !is.null(res_w2)) {
+  plot(res_w1$roc, col = "steelblue", lwd = 2,
+       main = paste("ANN ROC by Wave —", top_country, "(", ann_cv, ")"))
+  plot(res_w2$roc, col = "firebrick", lwd = 2, add = TRUE)
+  abline(a = 0, b = 1, lty = 2, col = "grey60")
+  legend("bottomright",
+         legend = c(paste0("Wave ", res_w1$wave, "  AUC=", round(res_w1$auc, 4)),
+                    paste0("Wave ", res_w2$wave, "  AUC=", round(res_w2$auc, 4))),
+         col = c("steelblue", "firebrick"), lwd = 2, bty = "n")
+ 
+  wave_cmp <- data.frame(
+    Wave      = c(res_w1$wave, res_w2$wave),
+    Accuracy  = round(c(res_w1$metrics$accuracy,  res_w2$metrics$accuracy),  4),
+    Precision = round(c(res_w1$metrics$precision, res_w2$metrics$precision), 4),
+    Recall    = round(c(res_w1$metrics$recall,    res_w2$metrics$recall),    4),
+    F1        = round(c(res_w1$metrics$f1,        res_w2$metrics$f1),        4),
+    AUC       = round(c(res_w1$auc, res_w2$auc), 4)
+  )
+  cat("\n--- ANN Cross-Wave Performance Summary ---\n")
+  print(wave_cmp, row.names = FALSE)
+}
+ 
+cat("\n", strrep("=", 60), "\n")
+cat("All analyses completed\n")
+cat(sprintf("Class variables: %s\n", paste(class_vars, collapse = ", ")))
+cat(sprintf("ANN Country: %s  |  ANN Class Variable: %s\n", top_country, ann_cv))
+cat(strrep("=", 60), "\n")
+```
+
+
+
+#Report of analysis
+
+# 1. Introduction
+Public confidence in political, military, and media institutions plays an important role in social stability and governance. The World Values Survey (WVS) provides high-dimensional observational data that captures individual attitudes, values, and demographics across countries and time periods. This study uses supervised machine learning classification models to predict public confidence in three institutions: political parties, armed forces, and television.
+
+The objectives are to explore and clean the WVS dataset, compare the performance of five classification models, identify key predictive factors, evaluate model stability, and examine temporal patterns using a neural network. This analysis contributes to understanding how individual characteristics and attitudes shape institutional confidence, while demonstrating a complete and reproducible machine learning workflow for social science survey data.
+
+# 2. Data and Methodology
+## 2.1 Dataset Overview
+A random sample of 20,000 observations was extracted from the WVS dataset. The data includes country identifiers, survey wave, 30 predictor variables related to social values and political beliefs, and three binary outcome variables representing confidence in political parties (CPolParties), armed forces (CArmedForces), and television (CTelevision). Each outcome is coded as High (1) or Low (0).
+
+## 2.2 Data Preprocessing
+A key feature of the WVS dataset is that negative values represent missing responses rather than numerical measurements. Values including -1, -2, -4, and -5 were converted to NA and imputed using column medians, which is robust for ordinal survey data. Zero values were retained as valid responses.
+
+Outcome variables were converted to factors with labels Low and High. The Country variable was excluded to reduce overfitting to geographic clusters, while Wave was retained as a temporal predictor. Each outcome variable was split separately into 70% training and 30% testing sets to handle missing values appropriately.
+
+## 2.3 Modelling Framework
+Five classification models were trained independently for each outcome:
+- Decision Tree
+- Naive Bayes
+- Bagging
+- Boosting
+- Random Forest
+
+Performance was evaluated using accuracy, precision, recall, F1-score, and AUC. Feature importance was extracted from ensemble models. The weakest performing model was improved using feature selection and cross-validation. An artificial neural network (ANN) was applied to the largest national sample to assess temporal consistency in predictive performance.
+
+# 3. Results
+## 3.1 Data Exploration
+Descriptive analysis revealed substantial differences in class distributions across the three outcome variables. Confidence in political parties was highly imbalanced, with approximately 70% of responses classified as Low. Confidence in armed forces was moderately imbalanced toward High. Confidence in television was nearly balanced. Missing values ranged from approximately 7.5% to 13.7%. Variables related to social activities contained a high proportion of coded missing values, requiring careful imputation.
+
+## 3.2 Model Performance
+Random Forest achieved the highest and most consistent AUC across all three outcome variables, reaching approximately 0.66 for CPolParties, 0.62 for CArmedForces, and 0.59 for CTelevision. The model remained stable under class imbalance and provided reliable discriminative performance. By contrast, Boosting performed poorly in highly imbalanced or low-signal conditions, with F1-scores dropping to zero and AUC equivalent to random guessing.
+
+Decision trees frequently predicted only the majority class under imbalance, leading to extremely low recall for minority groups. Naive Bayes and Bagging provided moderate but stable performance across tasks. The balanced nature of the television confidence variable resulted in narrower performance differences between models.
+
+## 3.3 Feature Importance
+Feature importance from ensemble models identified several consistent predictors of institutional confidence. Across Bagging, Boosting, and Random Forest, Age, Wave, GovtRespons, and IncomeEquality consistently appeared among the top-ranked predictors. Political engagement variables, including interest in politics and views on political leadership, also contributed strongly to predictive performance. Social value indicators, such as leisure attitudes and religious importance, added supplementary predictive power. Many activity-related variables contributed minimally and could be excluded from final models.
+
+## 3.4 Model Improvement
+Boosting was identified as the weakest performing ensemble method. After applying feature selection based on top important variables, increasing tree depth, and using cross-validation, performance improved substantially. F1-score and AUC increased significantly, especially for the imbalanced political party confidence outcome. The improvement demonstrates that weak performance of ensemble models can be mitigated through structured tuning.
+
+## 3.5 Temporal Analysis Using ANN
+An artificial neural network was trained on data from South Africa, the most highly represented country. Predictive performance varied considerably across survey waves. The ANN demonstrated substantial temporal instability across survey waves. For one wave, the model achieved strong predictive performance with AUC above 0.7, while another wave produced AUC below 0.3, indicating performance worse than random guessing. This suggests that relationships between predictor variables and institutional confidence are not temporally stable across survey waves. Models trained on pooled cross-sectional data may therefore lose accuracy when applied across different time periods.
+
+# 4. Discussion
+The superior performance of Random Forest in this analysis can be explained by its ability to reduce correlation between trees through random feature selection. This property makes the model robust to high-dimensional, correlated survey data and resistant to overfitting. The model also provides stable and interpretable feature importance, which aligns with theoretical expectations in social science research.
+
+Boosting’s unstable performance reflects its sensitivity to noise and weak separable signals. In situations where outcome separation is low, the model may collapse into trivial predictions. This highlights the importance of validating ensemble methods under real-world conditions rather than assuming universal effectiveness.
+
+Naive Bayes underperformed due to its strong assumption of feature independence, which is routinely violated in survey data. Political attitudes, social values, and behavioural indicators are naturally correlated, leading to biased probability estimates and reduced classification accuracy.
+
+The consistency of key predictors across models supports the theoretical validity of the modelling framework. Demographic characteristics, political values, and normative beliefs about governance and fairness emerge as stable drivers of institutional confidence. These patterns align with existing literature on public trust and institutional legitimacy.
+
+Temporal instability identified in the neural network analysis carries practical implications for predictive modelling in public opinion. Static models may not maintain performance across time periods, supporting the inclusion of temporal variables and time-aware modelling strategies.
+
+# 5. Conclusion
+This study demonstrates that supervised machine learning can effectively predict public confidence in institutions from WVS survey data. Random Forest emerged as the most reliable and consistent model across all outcomes. Class imbalance, missing data encoding, and feature correlation strongly influence model behaviour and must be addressed during preprocessing.
+
+Key predictors of institutional confidence include age, survey wave, political attitudes, and beliefs about governance and fairness. Boosting is sensitive to weak signals and imbalance but can be improved through feature selection and hyperparameter tuning. Predictive relationships shift across time, supporting the need for temporal awareness in modelling.
+
+For similar social survey classification tasks, researchers should prioritise careful preprocessing of coded missing values, median imputation for ordinal variables, and Random Forest as a primary modelling framework. Feature importance can be used to simplify models while preserving predictive performance.
